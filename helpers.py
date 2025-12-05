@@ -5,6 +5,8 @@ from transformers import Trainer, EvalPrediction
 from transformers.trainer_utils import PredictionOutput
 from typing import Tuple
 from tqdm.auto import tqdm
+import torch
+from torch import nn
 
 QA_MAX_ANSWER_LENGTH = 30
 
@@ -24,6 +26,21 @@ def prepare_dataset_nli(examples, tokenizer, max_seq_length=None):
     tokenized_examples['label'] = examples['label']
     return tokenized_examples
 
+def prepare_dataset_nli_hypothesis_only(examples, tokenizer, max_length):
+    """
+    Preprocess SNLI/MNLI-style NLI examples for a hypothesis-only model.
+    Only the hypothesis is fed to the model; the premise is ignored.
+    """
+    # examples["hypothesis"] is a list of strings
+    tokenized = tokenizer(
+        examples["hypothesis"],
+        padding="max_length",
+        truncation=True,
+        max_length=max_length
+    )
+    # Keep the label unchanged
+    tokenized["labels"] = examples["label"]
+    return tokenized
 
 # This function computes sentence-classification accuracy.
 # Functions with signatures like this one work as the "compute_metrics" argument of transformers.Trainer.
@@ -312,3 +329,36 @@ class QuestionAnsweringTrainer(Trainer):
         self.control = self.callback_handler.on_evaluate(self.args, self.state,
                                                          self.control, metrics)
         return metrics
+    
+class DebiasedTrainer(Trainer):
+    """
+        Trainer that uses per-example weights (stored in 'weight' column of the dataset)
+        to reweight the cross-entropy loss as described in Part 2.
+    """
+    def compute_loss(self, model, inputs, return_outputs=False):
+        # Extract labels and weights from inputs
+        labels = inputs.pop("labels")
+        weights = inputs.pop("weight", None)
+
+        outputs = model(**inputs)
+        logits = outputs.logits
+
+        # Standard per-example cross-entropy
+        loss_fct = nn.CrossEntropyLoss(reduction="none")
+        loss_per_example = loss_fct(
+            logits.view(-1, self.model.config.num_labels),
+            labels.view(-1)
+        )
+
+        if weights is None:
+            # Fallback to standard mean loss if no weights are provided
+            loss = loss_per_example.mean()
+        else:
+            # weights is a tensor of shape [batch_size]
+            weights = weights.view(-1).to(loss_per_example.device)
+            # Weighted average: sum(w * loss) / sum(w)
+            loss = (loss_per_example * weights).sum() / weights.sum()
+
+        if return_outputs:
+            return loss, outputs
+        return loss
